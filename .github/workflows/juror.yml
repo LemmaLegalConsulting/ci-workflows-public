@@ -29,7 +29,8 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.draft == false &&
         github.event.pull_request.user.type == 'User' &&
-        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.event.pull_request.user.login != '' &&
+        !endsWith(github.event.pull_request.user.login, '[bot]') &&
         (github.event.action == 'opened' || github.event.action == 'ready_for_review' ||
          (github.event.action == 'labeled' && github.event.label.name == 'ai-review'))))
     runs-on: ubuntu-latest
@@ -103,7 +104,8 @@ jobs:
           fi
           # Re-check current PR state in case it changed while waiting for the runner.
           if [[ "$REVIEW_EVENT" == pull_request_target ]] && ! jq -e '
-            .draft == false and .user.type == "User" and .user.login != "dependabot[bot]"
+            .draft == false and .user.type == "User" and
+            (.user.login | type == "string" and length > 0 and (ascii_downcase | endswith("[bot]") | not))
           ' "$RUNNER_TEMP/pr.json" > /dev/null; then
             echo "Automatic review skipped: draft or bot PR."
             echo "review=false" >> "$GITHUB_OUTPUT"
