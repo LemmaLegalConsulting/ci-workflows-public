@@ -1,0 +1,305 @@
+name: Shared Juror AI review (public repositories)
+
+on:
+  workflow_call:
+    secrets:
+      JUROR_OPENAI_API_KEY:
+        required: false
+      JUROR_GEMINI_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    # Never schedule this secret-bearing workflow on the hosted runner for fork PRs,
+    # drafts, bots, or unrelated labels. A manual dispatch is an explicit override.
+    if: >-
+      github.repository_owner == 'LemmaLegalConsulting' &&
+      github.event.repository.private == false &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.default_branch != '' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' &&
+        github.event.pull_request.base.ref == github.event.repository.default_branch &&
+        github.event.pull_request.base.repo.full_name == github.repository &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.user.type == 'User' &&
+        github.event.pull_request.user.login != '' &&
+        !endsWith(github.event.pull_request.user.login, '[bot]') &&
+        (github.event.action == 'opened' || github.event.action == 'ready_for_review' ||
+         (github.event.action == 'labeled' && github.event.label.name == 'ai-review'))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check review credentials are configured
+        id: credentials
+        shell: bash
+        env:
+          JUROR_OPENAI_API_KEY: ${{ secrets.JUROR_OPENAI_API_KEY }}
+          JUROR_GEMINI_API_KEY: ${{ secrets.JUROR_GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${JUROR_OPENAI_API_KEY:-}" =~ [^[:space:]] || ! "${JUROR_GEMINI_API_KEY:-}" =~ [^[:space:]] ]]; then
+            echo "Juror review skipped: configure both provider secrets in this repository."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Validate pull request
+        id: eligibility
+        if: steps.credentials.outputs.ready == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+          REVIEW_EVENT: ${{ github.event_name }}
+          EVENT_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Enter a positive pull request number."
+            exit 1
+          fi
+          # Re-read the actual repository metadata before checkout or provider calls.
+          repo_info="$(curl --fail --silent --show-error --retry 2 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY")"
+          if ! default_branch="$(jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.full_name == $repo and .owner.login == "LemmaLegalConsulting" and
+                   .private == false and .visibility == "public" and .archived == false and .disabled == false) |
+            .default_branch | select(type == "string" and length > 0)
+          ' <<< "$repo_info")"; then
+            echo "Juror review skipped: caller is no longer an active repository of the required visibility."
+            echo "review=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$default_branch" != "$EVENT_DEFAULT_BRANCH" || "$GITHUB_REF" != "refs/heads/$default_branch" ]] ||
+            ! git check-ref-format "refs/heads/$default_branch"; then
+            echo "Juror review skipped: the default branch changed or could not be verified."
+            echo "review=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          curl --fail --silent --show-error --retry 2 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pr.json"
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg base "$default_branch" '
+            .state == "open" and .base.ref == $base and .base.repo.full_name == $repo and
+            .head.repo.full_name == $repo
+          ' "$RUNNER_TEMP/pr.json" > /dev/null; then
+            if [[ "$REVIEW_EVENT" == pull_request_target ]]; then
+              echo "Juror review skipped: the PR is no longer open, same-repository, and targeting the default branch."
+              echo "review=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::Select an open, same-repository PR targeting the default branch."
+            exit 1
+          fi
+          # Re-check current PR state in case it changed while waiting for the runner.
+          if [[ "$REVIEW_EVENT" == pull_request_target ]] && ! jq -e '
+            .draft == false and .user.type == "User" and
+            (.user.login | type == "string" and length > 0 and (ascii_downcase | endswith("[bot]") | not))
+          ' "$RUNNER_TEMP/pr.json" > /dev/null; then
+            echo "Automatic review skipped: draft or bot PR."
+            echo "review=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "review=true" >> "$GITHUB_OUTPUT"
+          printf 'default_branch=%s\n' "$default_branch" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout caller's trusted default branch
+        if: steps.eligibility.outputs.review == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ steps.eligibility.outputs.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        if: steps.eligibility.outputs.review == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Install pinned Juror and OpenCode
+        if: steps.eligibility.outputs.review == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Install before exposing API keys; never install or execute PR code.
+          root="$RUNNER_TEMP/juror"
+          umask 077
+          mkdir -p "$root"
+          npm install --prefix "$root" --no-audit --no-fund juror-ai@1.4.8 opencode-ai@1.17.20
+          # Juror 1.4.8 has no serial-review option; keep its normal combined report,
+          # budget, and timeout handling but await each reviewer for consistent resource use.
+          # Fail closed if the pinned npm package no longer matches the reviewed code.
+          node - "$root/node_modules/juror-ai/dist/harness/runner.js" <<'JS'
+          const fs = require('node:fs');
+          const file = process.argv[2];
+          const path = require('node:path');
+          const manifest = path.resolve(path.dirname(file), '../../package.json');
+          if (JSON.parse(fs.readFileSync(manifest, 'utf8')).version !== '1.4.8') {
+            throw new Error('Unexpected Juror version; refusing to start parallel reviews.');
+          }
+          const original = '    return Promise.all(enabled.map((m, index) => runOne(m, index, o, ambient, budgetUsd)));';
+          const source = fs.readFileSync(file, 'utf8');
+          if (source.split(original).length !== 2) {
+            throw new Error('Unexpected Juror fan-out implementation; refusing to start parallel reviews.');
+          }
+          const serial = [
+            '    const runs = [];',
+            '    for (const [index, m] of enabled.entries()) {',
+            '        runs.push(await runOne(m, index, o, ambient, budgetUsd));',
+            '    }',
+            '    return runs;',
+          ].join('\n');
+          fs.writeFileSync(file, source.replace(original, serial));
+          JS
+          node --check "$root/node_modules/juror-ai/dist/harness/runner.js"
+          # Verification runs after both reviewers. Its default pool is four workers;
+          # keep it serial too, matching the private review policy.
+          node - "$root/node_modules/juror-ai/dist/merge/verify.js" <<'JS'
+          const fs = require('node:fs');
+          const file = process.argv[2];
+          const original = 'const CONCURRENCY = 4;';
+          const source = fs.readFileSync(file, 'utf8');
+          if (source.split(original).length !== 2) {
+            throw new Error('Unexpected verifier concurrency; refusing to start parallel verification.');
+          }
+          fs.writeFileSync(file, source.replace(original, 'const CONCURRENCY = 1;'));
+          JS
+          node --check "$root/node_modules/juror-ai/dist/merge/verify.js"
+          mkdir -p "$root/bin"
+          # Juror 1.4.8 passes each opencode model's own secret as FIREWORKS_API_KEY.
+          # Translate it to the selected native provider's variable, never forward it to Fireworks.
+          # This allows Google's native API to preserve Gemini tool-call thought signatures.
+          cat > "$root/bin/opencode" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          binary="$(dirname "$0")/../node_modules/.bin/opencode"
+          if [[ "${1:-}" == run ]]; then
+            model=""
+            args=("$@")
+            for ((i=0; i<${#args[@]}-1; i++)); do
+              if [[ "${args[i]}" == -m ]]; then
+                model="${args[i+1]}"
+                break
+              fi
+            done
+            case "$model" in
+              openai/*) export OPENAI_API_KEY="${FIREWORKS_API_KEY:?Missing model key}" ;;
+              google/*) export GOOGLE_GENERATIVE_AI_API_KEY="${FIREWORKS_API_KEY:?Missing model key}" ;;
+              *) echo "Unsupported model provider" >&2; exit 1 ;;
+            esac
+            unset FIREWORKS_API_KEY
+            # Juror's pinned OpenCode predates these models. Refresh the live
+            # provider catalog inside each isolated harness before inference.
+            catalog="$("$binary" models "${model%%/*}" --refresh)"
+            if ! grep -Fx -- "$model" <<< "$catalog" >/dev/null; then
+              echo "Requested model is absent from the refreshed provider catalog: $model" >&2
+              exit 1
+            fi
+          fi
+          unset FIREWORKS_API_KEY
+          exec "$binary" "$@"
+          SH
+          chmod 755 "$root/bin/opencode"
+          "$root/bin/opencode" --version
+          "$root/node_modules/.bin/juror" --version
+          echo "$root/bin" >> "$GITHUB_PATH"
+
+      - name: Run both reviewers sequentially
+        if: steps.eligibility.outputs.review == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JUROR_OPENAI_API_KEY: ${{ secrets.JUROR_OPENAI_API_KEY }}
+          JUROR_GEMINI_API_KEY: ${{ secrets.JUROR_GEMINI_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+          POST_REVIEW: ${{ github.event_name == 'pull_request_target' || github.event.inputs.post_review == 'true' }}
+        run: |
+          set -euo pipefail
+          : "${JUROR_OPENAI_API_KEY:?Add the JUROR_OPENAI_API_KEY repository secret}"
+          : "${JUROR_GEMINI_API_KEY:?Add the JUROR_GEMINI_API_KEY repository secret}"
+          # Keep provider state in a job-scoped directory.
+          umask 077
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/juror/config"
+          export XDG_DATA_HOME="$RUNNER_TEMP/juror/data"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/juror/cache"
+          export XDG_STATE_HOME="$RUNNER_TEMP/juror/state"
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+          # Defaults live in the pinned shared workflow, never in PR-controlled files.
+          # Juror still obtains AGENTS.md policy and diff from the caller's trusted base.
+          cat > "$RUNNER_TEMP/juror/trusted-config.yml" <<'JUROR_CONFIG'
+          # Juror: one independent review from each provider, followed by merged findings.
+          # API keys are GitHub Actions secrets, never committed here.
+          version: 1
+          models:
+            - id: openai
+              label: GPT-6.2 Sol
+              harness: opencode
+              harness_model: openai/gpt-6.2-sol
+              args: { variant: high }
+              secret: JUROR_OPENAI_API_KEY
+              timeout_seconds: 900
+            - id: gemini
+              label: Gemini 3.5 Flash-Lite
+              harness: opencode
+              harness_model: google/gemini-3.5-flash-lite
+              args: { variant: medium }
+              secret: JUROR_GEMINI_API_KEY
+              timeout_seconds: 600
+          
+          consensus:
+            # Sol deduplicates and adversarially checks single-reviewer findings.
+            min_agreement: 1
+            verify_solo_findings: true
+            referee_model: openai
+            verify_model: openai
+          
+          review:
+            publish_mode: consensus
+            severity_floor: P2
+            max_inline_comments: 12
+          
+          budget:
+            # Estimate-based planning target only; actual provider charges can exceed it.
+            target_cost_usd_per_pr: 1.0
+            on_exceed: skip
+          
+          output:
+            cost_receipt: true
+            suppressed_findings: collapsed
+          JUROR_CONFIG
+          args=(review --pr "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --repo-dir "$GITHUB_WORKSPACE"
+            --config "$RUNNER_TEMP/juror/trusted-config.yml"
+            --models openai,gemini --post --json "$RUNNER_TEMP/juror.json"
+            --markdown "$RUNNER_TEMP/juror.md")
+          if [[ "$POST_REVIEW" != true ]]; then
+            args+=(--dry-run)
+          fi
+          "$RUNNER_TEMP/juror/node_modules/.bin/juror" "${args[@]}"
+          cat "$RUNNER_TEMP/juror.md" >> "$GITHUB_STEP_SUMMARY"
+          # Make incomplete dual-model runs visible; findings themselves remain advisory.
+          if ! jq -e '
+            ([.runs[] | select(.modelId == "openai" and .ok == true)] | length) == 1 and
+            ([.runs[] | select(.modelId == "gemini" and .ok == true)] | length) == 1
+          ' "$RUNNER_TEMP/juror.json" > /dev/null; then
+            echo "::error::Both reviewers did not complete successfully; see the Juror report and logs."
+            exit 1
+          fi
+
+      - name: Remove temporary review and provider state
+        if: always() && steps.credentials.outputs.ready == 'true'
+        shell: bash
+        run: |
+          rm -rf -- "$RUNNER_TEMP/juror"
+          rm -f -- "$RUNNER_TEMP/pr.json" "$RUNNER_TEMP/juror.json" "$RUNNER_TEMP/juror.md"
